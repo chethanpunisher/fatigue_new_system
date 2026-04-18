@@ -13,7 +13,11 @@ import serial.tools.list_ports
 import threading
 import queue
 import re
+import json
+import os
 from collections import deque
+
+CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cal_data.json")
 
 try:
     import matplotlib
@@ -68,6 +72,8 @@ class App:
         self.sv_weight  = tk.StringVar(value="---")
         self.sv_sps     = tk.StringVar(value="---")
         self.sv_piston  = tk.StringVar(value="NEUTRAL")
+
+        self._pending_zero_v: float | None = None  # accumulates cal zero across lines
 
         self._style()
         self._build_topbar()
@@ -186,6 +192,7 @@ class App:
         self._flat_btn(r1, "■ STOP", C["red"],   lambda: self._send("STOP")).pack(side=tk.LEFT, padx=2)
         self._flat_btn(r1, "CAL",    C["blue"],  lambda: self._send("CAL")).pack(side=tk.LEFT, padx=2)
         self._flat_btn(r1, "OK",     C["blue"],  lambda: self._send("OK")).pack(side=tk.LEFT, padx=2)
+        self._flat_btn(r1, "↑ Cal",  C["orange"], self._send_saved_cal).pack(side=tk.LEFT, padx=2)
 
         r2 = tk.Frame(card, bg=C["widget"])
         r2.pack(fill=tk.X, pady=(4, 2))
@@ -384,6 +391,10 @@ class App:
             self.btn_conn.config(text="  Disconnect  ", bg=C["red"])
             self.lbl_status.config(text=f"● {port} @ {baud}", fg="#33cc33")
             self._log(f"Connected → {port}  {baud} baud\n", "sys")
+            cal = self._load_cal()
+            if cal:
+                offset_v, scale_kgv = cal
+                self.root.after(500, lambda: self._send(f"SET_CAL {offset_v:.6f} {scale_kgv:.6f}"))
         except serial.SerialException as e:
             messagebox.showerror("Connection Error", str(e))
 
@@ -450,6 +461,17 @@ class App:
         if m:
             self.sv_piston.set(m.group(1).upper())
 
+        # Calibration complete — "  Zero voltage  : 0.012345 V"
+        m = re.search(r'Zero voltage\s*:\s*([\d.]+)\s*V', line)
+        if m:
+            self._pending_zero_v = float(m.group(1))
+
+        # "  Scale factor  : 1234.5678 kg/V"  — save both when seen together
+        m = re.search(r'Scale factor\s*:\s*([\d.]+)\s*kg/V', line)
+        if m and self._pending_zero_v is not None:
+            self._save_cal(self._pending_zero_v, float(m.group(1)))
+            self._pending_zero_v = None
+
     def _send(self, cmd: str):
         if not self.ser or not self.ser.is_open:
             self._log("Not connected.\n", "err")
@@ -468,6 +490,31 @@ class App:
             messagebox.showerror("Input Error", "Enter a valid numeric weight (kg).")
             return
         self._send(f"KWV - {val}")
+
+    # ── calibration persistence ───────────────────────────────────────────────
+    def _save_cal(self, offset_v: float, scale_kgv: float):
+        try:
+            with open(CAL_FILE, "w") as f:
+                json.dump({"offset_v": offset_v, "scale_kgv": scale_kgv}, f, indent=2)
+            self._log(f"[CAL SAVED] offset={offset_v:.6f} V  scale={scale_kgv:.6f} kg/V\n", "sys")
+        except Exception as e:
+            self._log(f"[CAL SAVE ERR] {e}\n", "err")
+
+    def _load_cal(self):
+        try:
+            with open(CAL_FILE) as f:
+                d = json.load(f)
+            return float(d["offset_v"]), float(d["scale_kgv"])
+        except Exception:
+            return None
+
+    def _send_saved_cal(self):
+        cal = self._load_cal()
+        if cal is None:
+            self._log("No saved calibration found.\n", "err")
+            return
+        offset_v, scale_kgv = cal
+        self._send(f"SET_CAL {offset_v:.6f} {scale_kgv:.6f}")
 
     # ── log helpers ───────────────────────────────────────────────────────────
     def _log(self, text: str, tag: str = "rx"):

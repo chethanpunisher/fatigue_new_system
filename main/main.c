@@ -9,6 +9,7 @@
 #include "adc_sample.h"
 #include "loadcell_service.h"
 #include "actuator_service.h"
+#include "step_logger.h"
 
 // ─────────────────────────────────────────────
 //  Hardware pins
@@ -21,6 +22,12 @@
 #define PIN_SCK   18
 
 // ─────────────────────────────────────────────
+//  SINE frequency limits
+// ─────────────────────────────────────────────
+#define FREQ_MIN_HZ  0.1f
+#define FREQ_MAX_HZ  5.0f
+
+// ─────────────────────────────────────────────
 //  Shared state
 // ─────────────────────────────────────────────
 #define QUEUE_LEN 32
@@ -30,8 +37,6 @@ static ads1262_t     s_adc;
 
 // ════════════════════════════════════════════════════════
 //  ADC task — CPU0, priority 5
-//  Blocks on every DRDY pulse and always pushes to queue.
-//  loadcell_task decides what to do with each sample.
 // ════════════════════════════════════════════════════════
 static void adc_task(void *arg)
 {
@@ -51,46 +56,42 @@ static void adc_task(void *arg)
         }
         fail_count = 0;
         sample_t s = { .raw = r.raw, .voltage = r.voltage };
-        xQueueSend(s_queue, &s, 0);   // drop if full — never stall ADC timing
+        xQueueSend(s_queue, &s, 0);
     }
 }
 
 // ════════════════════════════════════════════════════════
 //  Console task — CPU1, priority 3
-//  Reads UART0 (CP2102) and routes commands to loadcell_task
-//  and actuator_task.
 //
-//  Load cell commands:
-//    RD            — start weight + voltage display
-//    STOP          — stop display
-//    CAL           — begin 2-step calibration
-//    OK            — confirm current calibration step
-//    KWV - <kg>    — enter known weight  (e.g. KWV - 120.0)
+//  Original commands (unchanged):
+//    RD, STOP, CAL, OK, KWV - <kg>
+//    PA+/PA-/PA STOP, FA+/FA-/FA STOP, ACT STOP
+//    PISTON UP/DOWN/STOP
 //
-//  Actuator commands:
-//    PA+ <speed>   — pressure actuator extend  (speed 1–100 %)
-//    PA- <speed>   — pressure actuator retract (speed 1–100 %)
-//    PA STOP       — stop pressure actuator
-//    FA+ <speed>   — flow actuator extend      (speed 1–100 %)
-//    FA- <speed>   — flow actuator retract     (speed 1–100 %)
-//    FA STOP       — stop flow actuator
-//    ACT STOP      — stop ALL actuators
-//
-//  Piston direction commands (GPIO25/GPIO26 — safety interlocked):
-//    PISTON UP     — GPIO25=HIGH  GPIO26=LOW
-//    PISTON DOWN   — GPIO25=LOW   GPIO26=HIGH
-//    PISTON STOP   — GPIO25=LOW   GPIO26=LOW  (neutral / safe state)
+//  New PID / fatigue testing commands:
+//    SINE f Fm A       Start sine: freq=f Hz, mean=Fm kg, amp=A kg
+//    ESTOP             Immediate stop — all outputs off, piston neutral
+//    SET_KP val        Proportional gain
+//    SET_KI val        Integral gain
+//    SET_KD val        Derivative gain
+//    SET_KFF val       Feedforward gain
+//    SET_BIAS val      Flow bias duty %
+//    SET_FMAX val      Force safety limit (kg)
+//    SET_FLOW val      Open-loop flow at val% (only when PID disabled)
+//    SET_PRES val      Pressure solenoid duty %
+//    STEP_START        Begin step-response burst capture (1200 Hz)
+//    STEP_STOP         Stop burst capture
+//    DUMP              Stream captured CSV over UART
+//    STATUS            Print current gains, setpoint, actual, state
 // ════════════════════════════════════════════════════════
 static void console_task(void *arg)
 {
-    // Install interrupt-driven UART0 driver (RX only).
-    // TX continues via the low-level VFS path used by printf.
     esp_err_t err = uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) ESP_ERROR_CHECK(err);
 
     printf("Load cell commands:\n");
     printf("  RD            - start weight display\n");
-    printf("  STOP          - stop display\n");
+    printf("  STOP          - stop display (or graceful stop if sine running)\n");
     printf("  CAL           - begin 2-step calibration\n");
     printf("  OK            - confirm calibration step\n");
     printf("  KWV - <kg>    - enter known weight (e.g. KWV - 120.0)\n\n");
@@ -106,8 +107,14 @@ static void console_task(void *arg)
     printf("  PISTON UP     - GPIO25=HIGH GPIO26=LOW  (up direction)\n");
     printf("  PISTON DOWN   - GPIO25=LOW  GPIO26=HIGH (down direction)\n");
     printf("  PISTON STOP   - GPIO25=LOW  GPIO26=LOW  (neutral/safe)\n\n");
+    printf("PID / fatigue testing commands:\n");
+    printf("  SINE f Fm A   - start sine: freq=f Hz, mean=Fm kg, amp=A kg\n");
+    printf("  ESTOP         - immediate stop, all outputs off\n");
+    printf("  SET_KP/KI/KD/KFF/BIAS/FMAX/FLOW/PRES <val>\n");
+    printf("  STEP_START / STEP_STOP / DUMP\n");
+    printf("  STATUS\n\n");
 
-    char          line[48];
+    char          line[64];
     int           pos   = 0;
     QueueHandle_t lc_q  = loadcell_cmd_queue();
     QueueHandle_t act_q = actuator_cmd_queue();
@@ -117,13 +124,29 @@ static void console_task(void *arg)
         if (uart_read_bytes(UART_NUM_0, &ch, 1, pdMS_TO_TICKS(200)) <= 0)
             continue;
 
-        if (ch == '\r') continue;   // ignore CR in CR+LF pairs
+        if (ch == '\r') continue;
 
         if (ch == '\n') {
             line[pos] = '\0';
             pos = 0;
 
-            // ── Load cell commands ───────────────────────────────────────
+            // ════════════════════════════════════════════════════════
+            //  ESTOP — fastest path, checked before all other parsing
+            // ════════════════════════════════════════════════════════
+            if (strcmp(line, "ESTOP") == 0) {
+                g_pid_enabled = false;
+                cytron_stop(&g_flow_dev);
+                cytron_stop(&g_pres_dev);
+                piston_dir_set(PISTON_NEUTRAL);
+                sine_gen_stop(&s_sine);
+                pid_reset(&s_pid);
+                printf("ACK ESTOP\n");
+                continue;
+            }
+
+            // ════════════════════════════════════════════════════════
+            //  Load cell commands
+            // ════════════════════════════════════════════════════════
             lc_cmd_t lc = { .value = 0.0f };
 
             if (strcmp(line, "RD") == 0) {
@@ -131,8 +154,14 @@ static void console_task(void *arg)
                 xQueueSend(lc_q, &lc, pdMS_TO_TICKS(100));
 
             } else if (strcmp(line, "STOP") == 0) {
-                lc.type = LC_CMD_STOP;
-                xQueueSend(lc_q, &lc, pdMS_TO_TICKS(100));
+                // If sine is running → graceful ramp-down; otherwise normal stop
+                if (g_pid_enabled || sine_gen_is_running(&s_sine)) {
+                    sine_gen_stop(&s_sine);
+                    printf("ACK STOP\n");
+                } else {
+                    lc.type = LC_CMD_STOP;
+                    xQueueSend(lc_q, &lc, pdMS_TO_TICKS(100));
+                }
 
             } else if (strcmp(line, "CAL") == 0) {
                 lc.type = LC_CMD_CAL;
@@ -146,60 +175,151 @@ static void console_task(void *arg)
                 lc.type = LC_CMD_KWV;
                 xQueueSend(lc_q, &lc, pdMS_TO_TICKS(100));
 
-            // ── Actuator commands ────────────────────────────────────────
+            } else if (sscanf(line, "SET_CAL %f %f", &lc.value, &lc.value2) == 2) {
+                lc.type = LC_CMD_SET_CAL;
+                xQueueSend(lc_q, &lc, pdMS_TO_TICKS(100));
+
+            // ════════════════════════════════════════════════════════
+            //  PID / fatigue testing commands
+            // ════════════════════════════════════════════════════════
+            } else if (strcmp(line, "STATUS") == 0) {
+                printf("STATUS kp=%.6f ki=%.6f kd=%.6f kff=%.6f bias=%.1f fmax=%.1f\n",
+                       g_kp, g_ki, g_kd, g_kff, g_flow_bias, g_force_limit_kg);
+                printf("STATUS fc=%.3f fa=%.3f fl=%.1f pr=%.1f st=%s cy=%" PRIu32 "\n",
+                       g_force_cmd_kg, g_force_actual_kg, g_flow_duty_pct, g_pres_duty,
+                       g_pid_enabled ? "RUN" :
+                       (s_sine.state == SINE_RAMP_UP   ? "RAMP_UP"   :
+                       (s_sine.state == SINE_RAMP_DOWN ? "RAMP_DOWN" : "IDLE")),
+                       s_sine.cycle_count);
+
+            } else if (strcmp(line, "STEP_START") == 0) {
+                step_logger_start();
+                printf("ACK STEP_START\n");
+
+            } else if (strcmp(line, "STEP_STOP") == 0) {
+                step_logger_stop();
+                printf("ACK STEP_STOP\n");
+
+            } else if (strcmp(line, "DUMP") == 0) {
+                step_logger_dump();   // streams CSV + DUMP_END
+
             } else {
-                act_cmd_t ac = { .speed = 0 };
-                unsigned int spd = 0;
+                float val = 0.0f;
 
-                if (sscanf(line, "PA+ %u", &spd) == 1) {
-                    ac.type  = ACT_CMD_EXTEND;
-                    ac.id    = ACT_PRESSURE;
-                    ac.speed = (uint8_t)spd;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                if (sscanf(line, "SET_KP %f", &val) == 1) {
+                    g_kp = val;
+                    printf("ACK SET_KP\n");
 
-                } else if (sscanf(line, "PA- %u", &spd) == 1) {
-                    ac.type  = ACT_CMD_RETRACT;
-                    ac.id    = ACT_PRESSURE;
-                    ac.speed = (uint8_t)spd;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_KI %f", &val) == 1) {
+                    g_ki = val;
+                    printf("ACK SET_KI\n");
 
-                } else if (strcmp(line, "PA STOP") == 0) {
-                    ac.type = ACT_CMD_STOP;
-                    ac.id   = ACT_PRESSURE;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_KD %f", &val) == 1) {
+                    g_kd = val;
+                    printf("ACK SET_KD\n");
 
-                } else if (sscanf(line, "FA+ %u", &spd) == 1) {
-                    ac.type  = ACT_CMD_EXTEND;
-                    ac.id    = ACT_FLOW;
-                    ac.speed = (uint8_t)spd;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_KFF %f", &val) == 1) {
+                    g_kff = val;
+                    printf("ACK SET_KFF\n");
 
-                } else if (sscanf(line, "FA- %u", &spd) == 1) {
-                    ac.type  = ACT_CMD_RETRACT;
-                    ac.id    = ACT_FLOW;
-                    ac.speed = (uint8_t)spd;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_BIAS %f", &val) == 1) {
+                    g_flow_bias = val;
+                    printf("ACK SET_BIAS\n");
 
-                } else if (strcmp(line, "FA STOP") == 0) {
-                    ac.type = ACT_CMD_STOP;
-                    ac.id   = ACT_FLOW;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_FMAX %f", &val) == 1) {
+                    g_force_limit_kg = val;
+                    printf("ACK SET_FMAX\n");
 
-                } else if (strcmp(line, "ACT STOP") == 0) {
-                    ac.type = ACT_CMD_STOP_ALL;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_FLOW %f", &val) == 1) {
+                    if (g_pid_enabled) {
+                        printf("NACK SET_FLOW PID_RUNNING\n");
+                    } else {
+                        if (val < 0.0f)   val = 0.0f;
+                        if (val > 100.0f) val = 100.0f;
+                        cytron_drive(&g_flow_dev, (int8_t)val);
+                        printf("ACK SET_FLOW\n");
+                    }
 
-                } else if (strcmp(line, "PISTON UP") == 0) {
-                    ac.type = ACT_CMD_PISTON_UP;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else if (sscanf(line, "SET_PRES %f", &val) == 1) {
+                    g_pres_duty = val;
+                    if (g_pid_enabled) {
+                        cytron_drive(&g_pres_dev, (int8_t)g_pres_duty);
+                    }
+                    printf("ACK SET_PRES\n");
 
-                } else if (strcmp(line, "PISTON DOWN") == 0) {
-                    ac.type = ACT_CMD_PISTON_DOWN;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                } else {
+                    float freq = 0.0f, f_mean = 0.0f, amp = 0.0f;
+                    if (sscanf(line, "SINE %f %f %f", &freq, &f_mean, &amp) == 3) {
+                        if ((f_mean - amp) <= 0.0f) {
+                            printf("NACK SINE R_RATIO_INVALID\n");
+                        } else if (freq < FREQ_MIN_HZ || freq > FREQ_MAX_HZ) {
+                            printf("NACK SINE FREQ_OUT_OF_RANGE\n");
+                        } else {
+                            pid_reset(&s_pid);
+                            sine_gen_start(&s_sine, freq, f_mean, amp);
+                            cytron_drive(&g_pres_dev, (int8_t)g_pres_duty);
+                            g_pid_enabled = true;
+                            printf("ACK SINE\n");
+                        }
 
-                } else if (strcmp(line, "PISTON STOP") == 0) {
-                    ac.type = ACT_CMD_PISTON_NEUTRAL;
-                    xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                    // ════════════════════════════════════════════════════
+                    //  Actuator commands (manual, existing)
+                    // ════════════════════════════════════════════════════
+                    } else {
+                        act_cmd_t ac = { .speed = 0 };
+                        unsigned int spd = 0;
+
+                        if (sscanf(line, "PA+ %u", &spd) == 1) {
+                            ac.type  = ACT_CMD_EXTEND;
+                            ac.id    = ACT_PRESSURE;
+                            ac.speed = (uint8_t)spd;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (sscanf(line, "PA- %u", &spd) == 1) {
+                            ac.type  = ACT_CMD_RETRACT;
+                            ac.id    = ACT_PRESSURE;
+                            ac.speed = (uint8_t)spd;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "PA STOP") == 0) {
+                            ac.type = ACT_CMD_STOP;
+                            ac.id   = ACT_PRESSURE;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (sscanf(line, "FA+ %u", &spd) == 1) {
+                            ac.type  = ACT_CMD_EXTEND;
+                            ac.id    = ACT_FLOW;
+                            ac.speed = (uint8_t)spd;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (sscanf(line, "FA- %u", &spd) == 1) {
+                            ac.type  = ACT_CMD_RETRACT;
+                            ac.id    = ACT_FLOW;
+                            ac.speed = (uint8_t)spd;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "FA STOP") == 0) {
+                            ac.type = ACT_CMD_STOP;
+                            ac.id   = ACT_FLOW;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "ACT STOP") == 0) {
+                            ac.type = ACT_CMD_STOP_ALL;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "PISTON UP") == 0) {
+                            ac.type = ACT_CMD_PISTON_UP;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "PISTON DOWN") == 0) {
+                            ac.type = ACT_CMD_PISTON_DOWN;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+
+                        } else if (strcmp(line, "PISTON STOP") == 0) {
+                            ac.type = ACT_CMD_PISTON_NEUTRAL;
+                            xQueueSend(act_q, &ac, pdMS_TO_TICKS(100));
+                        }
+                    }
                 }
             }
 
@@ -210,7 +330,7 @@ static void console_task(void *arg)
 }
 
 // ════════════════════════════════════════════════════════
-//  app_main — init ADS1262, create queue, launch tasks
+//  app_main
 // ════════════════════════════════════════════════════════
 void app_main(void)
 {
@@ -243,13 +363,15 @@ void app_main(void)
 
     printf("Input range    : 0-5.0 V (AVDD reference via REFMUX RMUP=AVDD, RMUN=AVSS)\n");
     printf("ADC task       : CPU0 @ 1200 SPS\n");
-    printf("Loadcell task  : CPU1 @ 100 Hz display + calibration\n");
+    printf("Loadcell task  : CPU1 @ 100 Hz display + 1200 Hz PID\n");
     printf("Actuator task  : CPU0 — pressure (DIR27/PWM14) + flow (DIR12/PWM13)\n");
     printf("Console task   : CPU1 — UART0 command input\n\n");
 
     s_queue = xQueueCreate(QUEUE_LEN, sizeof(sample_t));
 
+    // loadcell_init() initialises cytron devices + PID + sine + step_logger
     loadcell_init(s_queue);
+    // actuator_service_init() initialises piston direction GPIO only
     actuator_service_init();
 
     xTaskCreatePinnedToCore(adc_task,      "adc",      4096, NULL, 5, NULL, 0);
